@@ -1,0 +1,13 @@
+: recorded fixture of a chat completion stream
+event: message
+data: {"delta":"Hello"}
+
+event: message
+data: {"delta":" world"}
+
+event: message
+data: {"delta":"!"}
+
+event: done
+data: [DONE]
+
