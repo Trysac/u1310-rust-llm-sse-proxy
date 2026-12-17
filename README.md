@@ -1,42 +1,67 @@
 # rust-llm-sse-proxy
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![CI](https://github.com/Trysac/u1310-rust-llm-sse-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/Trysac/u1310-rust-llm-sse-proxy/actions/workflows/ci.yml)
+SSE streaming proxy for LLM APIs with per-client token quotas, clean stream cut-off, retries and Prometheus metrics.
 
-SSE streaming proxy for LLM APIs with per-client token quotas, clean stream cut-off, retries and Prometheus metrics
+Teams sharing an LLM key need per-client quotas, but enforcing them on streaming responses is hard: proxies either buffer the stream or cut it mid-event. This proxy forwards SSE without buffering, counts tokens per client and ends the stream cleanly at the quota.
 
-## Problem
+## Features
 
-Describe in two or three sentences the concrete problem this utility solves, who hits it, and what
-they do today without it. Replace this paragraph when the first real feature lands.
-
-## Install
-
-```sh
-cargo add trysac-rust-llm-sse-proxy --git https://github.com/Trysac/u1310-rust-llm-sse-proxy
-```
-
-Requires Rust 1.88 or newer. No dependencies outside the standard library.
+- Forwards SSE streams event by event without buffering (test with a mock upstream).
+- Per-client token quota: when exceeded mid-stream the proxy sends a final error event and closes on an event boundary.
+- Retries only before the first byte is sent; slow-client test shows bounded memory.
+- Prometheus metrics for requests, tokens and cut-offs per client.
+- Documented throughput benchmark against the mock upstream.
 
 ## Usage
 
-```rust
-use rust_llm_sse_proxy::{Error, normalize};
+```rust,no_run
+use std::sync::Arc;
 
-// normalize trims surrounding whitespace and lower-cases the text.
-assert_eq!(normalize("  Hello World ").as_deref(), Ok("hello world"));
+use rust_llm_sse_proxy::{ProxyConfig, SseProxy};
 
-// Blank input is rejected explicitly instead of returning an empty string.
-assert_eq!(rust_llm_sse_proxy::normalize("   "), Err(Error::Blank));
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let config = ProxyConfig::new("http://127.0.0.1:8080/v1/chat")
+        .expect("valid upstream URL")
+        .with_default_quota(10_000);
+    let proxy = Arc::new(SseProxy::new(config).expect("valid configuration"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await.expect("bind");
+    axum::serve(listener, proxy.clone().router()).await.expect("serve");
+}
 ```
 
-## Documentation
+Send chat requests to `http://127.0.0.1:3000/v1/chat` with an `x-client-id` header and an `authorization` header: the proxy forwards the request upstream and streams the SSE answer back, charging each forwarded event's tokens against the client's quota.
 
-- [Architecture](docs/ARCHITECTURE.md) and [decisions](docs/decisions/)
-- [Testing](docs/TESTING.md) and [security](docs/SECURITY.md)
-- [Project record](docs/PROJECT.md) and [stack](docs/STACK.md)
-- [Changelog](CHANGELOG.md) and [contributing guide](CONTRIBUTING.md)
+## Configuration
 
-## License
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `with_default_quota` | 1,000,000 | Token quota for clients without an override. |
+| `with_client_quota` | – | Quota override for one client id. |
+| `with_retry` | 1 attempt | Upstream attempts; retries happen only before the first byte is sent. |
+| `with_max_clients` | 10,000 | Tracked clients; the oldest is evicted when the cap is reached. |
 
-[MIT](LICENSE) (c) 2026 Miguel Gomez
+## Metrics
+
+`GET /metrics` exposes Prometheus counters: `sse_proxy_requests_total`, `sse_proxy_tokens_total` and `sse_proxy_cutoffs_total`, all labelled with `client`.
+
+## Limits
+
+- Upstream URLs are `http://` only: the crate ships a minimal HTTP/1.1 client because no TLS dependency is allowed. See `docs/ARCHITECTURE.md`.
+- Token counts are an approximation: the number of maximal alphanumeric runs in an event's data.
+- Request bodies are capped at 1 MiB, SSE lines at 16 KiB and single events at 1 MiB.
+
+## How to verify
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+cargo llvm-cov
+```
+
+The benchmark against the mock upstream runs with `cargo test --test benchmark -- --nocapture`; see `docs/BENCHMARK.md`.
+
+## Licence
+
+MIT.

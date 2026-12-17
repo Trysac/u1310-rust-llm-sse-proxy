@@ -9,4 +9,5 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Added: SSE streaming proxy with per-client token quotas, clean quota cut-off on an event boundary, pre-first-byte retries, Prometheus metrics and a built-in HTTP/1.1 upstream client.
 - Initial project structure from the factory utility template.

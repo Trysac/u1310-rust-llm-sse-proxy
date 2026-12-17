@@ -20,6 +20,10 @@ path = "src/lib.rs"
 conformance = []
 
 [dependencies]
+axum = ">=0.7,<0.9"
+http-body = "1"
+prometheus = ">=0.13,<0.15"
+tokio = ">=1,<2"
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
