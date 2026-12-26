@@ -4,7 +4,8 @@
 
 - The proxy is deployed between semi-trusted clients and one shared LLM key. It holds the upstream `authorization` header and forwards it; it never logs bodies, headers or client ids.
 - Client identity is the `x-client-id` header. It is **not** authentication: deploy the proxy behind an authenticating edge if clients are untrusted.
-- The upstream is reached over `http://` only (see the ADR); traffic to the upstream is therefore not confidential. That is a stated limitation, not a design choice.
+- An `https://` upstream must present a certificate for its name, signed by a public authority or by the one given in `with_root_certificate`. There is no option to skip that check. The list of authorities is compiled in: update `webpki-roots` to renew it.
+- With an `http://` upstream the traffic, including the `authorization` header, is not confidential.
 
 ## Input limits (denial of service)
 

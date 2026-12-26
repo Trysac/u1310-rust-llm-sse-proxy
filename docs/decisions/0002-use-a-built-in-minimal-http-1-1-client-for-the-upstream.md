@@ -1,6 +1,6 @@
 # Use a built-in minimal HTTP/1.1 client for the upstream
 
-Status: accepted (generated, pending human review)
+Status: accepted (generated, pending human review); the part about TLS is superseded by ADR 0004
 
 ## Context
 

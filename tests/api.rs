@@ -18,7 +18,6 @@ use std::future::poll_fn;
 use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
-use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::time::sleep;
 
@@ -31,6 +30,10 @@ use rust_llm_sse_proxy::tokens::count_tokens;
 use rust_llm_sse_proxy::{
     Error, MAX_BODY_BYTES, MAX_BUFFERED_EVENTS, ProxyConfig, SseProxy, sse_body_channel,
 };
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
 
 async fn spawn(router: axum::Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -42,7 +45,10 @@ async fn spawn(router: axum::Router) -> SocketAddr {
 }
 
 /// Reads once from `stream` (the `io-util` extension traits are unavailable).
-async fn read_some(stream: &mut TcpStream, buf: &mut [u8]) -> Result<usize, std::io::Error> {
+async fn read_some<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut [u8],
+) -> Result<usize, std::io::Error> {
     poll_fn(|cx| {
         let mut read_buf = ReadBuf::new(buf);
         Pin::new(&mut *stream)
@@ -53,7 +59,10 @@ async fn read_some(stream: &mut TcpStream, buf: &mut [u8]) -> Result<usize, std:
 }
 
 /// Writes all of `data` to `stream` (the `io-util` extension traits are unavailable).
-async fn write_all(stream: &mut TcpStream, mut data: &[u8]) -> Result<(), std::io::Error> {
+async fn write_all<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    mut data: &[u8],
+) -> Result<(), std::io::Error> {
     while !data.is_empty() {
         let written = poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, data)).await?;
         if written == 0 {
@@ -64,7 +73,7 @@ async fn write_all(stream: &mut TcpStream, mut data: &[u8]) -> Result<(), std::i
         }
         data = &data[written..];
     }
-    Ok(())
+    poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx)).await
 }
 
 fn sse_response(body: Body) -> Response {
@@ -458,13 +467,13 @@ async fn serves_prometheus_metrics() {
 }
 
 #[tokio::test]
-async fn client_rejects_https_urls_and_header_injection() {
+async fn client_rejects_other_schemes_and_header_injection() {
     let client = HttpClient::new(Duration::from_secs(1));
     let error = client
-        .request("POST", "https://example.com/v1/chat", &[], b"{}")
+        .request("POST", "ftp://example.com/v1/chat", &[], b"{}")
         .await
         .err()
-        .expect("https must be rejected");
+        .expect("ftp must be rejected");
     assert!(matches!(error, Error::InvalidUpstream(_)));
     let error = client
         .request(
@@ -632,10 +641,7 @@ fn rejects_invalid_configuration() {
         ProxyConfig::new("ftp://host/x"),
         Err(Error::InvalidUpstream(_))
     ));
-    assert!(matches!(
-        ProxyConfig::new("https://api.example.com/v1"),
-        Err(Error::InvalidUpstream(_))
-    ));
+    assert!(ProxyConfig::new("https://api.example.com/v1").is_ok());
     let long = format!("http://{}", "a".repeat(2100));
     assert!(matches!(
         ProxyConfig::new(&long),
@@ -695,4 +701,95 @@ proptest! {
         let expected = u64::try_from(text.split_whitespace().count()).unwrap_or(u64::MAX);
         prop_assert_eq!(count_tokens(&text), expected);
     }
+}
+
+/// Starts a TLS upstream for `names` that sends one event, waits for `resume` and sends another.
+/// Returns its port and the certificate that signs it.
+async fn start_tls_upstream(names: &[&str], resume: Arc<Notify>) -> (u16, Vec<u8>) {
+    let names: Vec<String> = names.iter().map(|&name| name.to_owned()).collect();
+    let signed = rcgen::generate_simple_self_signed(names).expect("certificate");
+    let certificate = signed.cert.der().clone();
+    let key = PrivatePkcs8KeyDer::from(signed.signing_key.serialize_der());
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.clone()], key.into())
+        .expect("server certificate");
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("local address").port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (acceptor, resume) = (acceptor.clone(), Arc::clone(&resume));
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    return; // the client did not trust the certificate
+                };
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.ends_with(b"{}") {
+                    let read = read_some(&mut stream, &mut buf).await.expect("request");
+                    request.extend_from_slice(&buf[..read]);
+                }
+                let head = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                    transfer-encoding: chunked\r\n\r\nb\r\ndata: one\n\n\r\n";
+                write_all(&mut stream, head).await.expect("first event");
+                resume.notified().await;
+                write_all(&mut stream, b"b\r\ndata: two\n\n\r\n0\r\n\r\n")
+                    .await
+                    .expect("second event");
+            });
+        }
+    });
+    (port, certificate.to_vec())
+}
+
+#[tokio::test]
+async fn forwards_an_https_upstream_event_by_event() {
+    let resume = Arc::new(Notify::new());
+    let (port, root) = start_tls_upstream(&["localhost"], Arc::clone(&resume)).await;
+    let config = ProxyConfig::new(&format!("https://localhost:{port}/v1/chat"))
+        .expect("https upstream")
+        .with_root_certificate(&root);
+    let (proxy, addr) = start_proxy(config).await;
+
+    let mut response = post_chat(addr, Some("alice")).await;
+    assert_eq!(response.status, 200);
+    let first = response
+        .body
+        .next_chunk()
+        .await
+        .expect("chunk")
+        .expect("event");
+    assert!(String::from_utf8_lossy(&first).contains("data: one"));
+    // The upstream has not sent the second event yet: the first one was not buffered.
+    resume.notify_one();
+    assert!(read_all(&mut response).await.contains("data: two"));
+    assert_eq!(proxy.quota_used("alice"), 2);
+}
+
+#[tokio::test]
+async fn refuses_a_certificate_it_cannot_verify() {
+    let resume = Arc::new(Notify::new());
+    let (port, root) = start_tls_upstream(&["other.example"], resume).await;
+    let url = format!("https://localhost:{port}/v1/chat");
+    let timeout = Duration::from_secs(5);
+    let unknown_authority = HttpClient::new(timeout);
+    let wrong_name = HttpClient::with_root_certificate(timeout, &root).expect("root");
+    for client in [unknown_authority, wrong_name] {
+        let result = client.request("POST", &url, &[], b"{}").await;
+        let error = result.err().expect("the certificate must be refused");
+        assert_eq!(error.code(), "upstream_unavailable");
+        assert!(error.to_string().contains("certificate"), "{error}");
+    }
+}
+
+#[test]
+fn rejects_an_unusable_root_certificate() {
+    let config = ProxyConfig::new("https://example.com/v1/chat")
+        .expect("https upstream")
+        .with_root_certificate(b"not a certificate");
+    let error = SseProxy::new(config).err().expect("must be rejected");
+    assert_eq!(error.code(), "invalid_config");
 }

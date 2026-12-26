@@ -23,7 +23,7 @@ use rust_llm_sse_proxy::{ProxyConfig, SseProxy};
 
 #[tokio::main]
 async fn main() {
-    let config = ProxyConfig::new("http://127.0.0.1:8080/v1/chat")
+    let config = ProxyConfig::new("https://api.example.com/v1/chat/completions")
         .expect("valid upstream URL")
         .with_default_quota(10_000);
     let proxy = Arc::new(SseProxy::new(config).expect("valid configuration"));

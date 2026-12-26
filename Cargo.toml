@@ -24,9 +24,12 @@ axum = ">=0.7,<0.9"
 http-body = "1"
 prometheus = ">=0.13,<0.15"
 tokio = ">=1,<2"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+webpki-roots = "1.0.12"
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 
 [lints.rust]
 unsafe_code = "forbid"

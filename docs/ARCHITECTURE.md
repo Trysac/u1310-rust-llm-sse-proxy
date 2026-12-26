@@ -13,12 +13,12 @@ client → `SseProxy::handle` (axum) → `HttpClient` (built-in HTTP/1.1) → up
 | `src/tokens.rs` | Approximate token counting (maximal alphanumeric runs). |
 | `src/quota.rs` | Per-client quota registry with a bounded client cap (oldest evicted). |
 | `src/metrics.rs` | Prometheus counters for requests, tokens and cut-offs per client. |
-| `src/http_client.rs` | Minimal HTTP/1.1 client over `tokio::net::TcpStream`. |
+| `src/http_client.rs` | Minimal HTTP/1.1 client over TCP or TLS (rustls). |
 | `src/proxy.rs` | The axum handlers, retry policy, streaming forwarder and bounded event channel. |
 
 ## Decisions
 
-- **Built-in HTTP/1.1 client.** The allowed dependency set offers no HTTP client with a streaming body API (`reqwest` gates `bytes_stream` behind a non-default feature), so `src/http_client.rs` implements POST, `Content-Length` and chunked response bodies over `tokio::net::TcpStream`. Consequence: `http://` upstreams only, no TLS. The main decision is recorded as an ADR in `docs/decisions/`.
+- **Built-in HTTP/1.1 client.** The allowed dependency set offers no HTTP client with a streaming body API (`reqwest` gates `bytes_stream` behind a non-default feature), so `src/http_client.rs` implements POST, `Content-Length` and chunked response bodies over `tokio::net::TcpStream`. `https://` upstreams use rustls with Mozilla's list of authorities (ADR 0004).
 - **No buffering.** The upstream body is read in ≤16 KiB chunks, parsed incrementally, and each rendered event is pushed into a bounded channel (`MAX_BUFFERED_EVENTS` = 16) that axum drains. A slow client slows the upstream read instead of growing memory; the slow-client test reads with a delay and asserts every event still arrives in order.
 - **Token counting** is the number of maximal alphanumeric runs in an event's data — deterministic and dependency-free. Swap `count_tokens` for a real tokenizer behind the same signature if needed.
 - **Quota cut-off** happens on an event boundary: the event that would exceed the quota is never forwarded; a final `event: error` with code `quota_exceeded` is sent and the stream ends cleanly.

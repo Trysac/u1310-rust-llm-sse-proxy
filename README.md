@@ -21,7 +21,7 @@ use rust_llm_sse_proxy::{ProxyConfig, SseProxy};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let config = ProxyConfig::new("http://127.0.0.1:8080/v1/chat")
+    let config = ProxyConfig::new("https://api.example.com/v1/chat/completions")
         .expect("valid upstream URL")
         .with_default_quota(10_000);
     let proxy = Arc::new(SseProxy::new(config).expect("valid configuration"));
@@ -39,6 +39,7 @@ Send chat requests to `http://127.0.0.1:3000/v1/chat` with an `x-client-id` head
 | `with_default_quota` | 1,000,000 | Token quota for clients without an override. |
 | `with_client_quota` | – | Quota override for one client id. |
 | `with_retry` | 1 attempt | Upstream attempts; retries happen only before the first byte is sent. |
+| `with_root_certificate` | – | One more trusted authority (DER) for `https://` upstreams, besides the public ones. |
 | `with_max_clients` | 10,000 | Tracked clients; the oldest is evicted when the cap is reached. |
 
 ## Metrics
@@ -47,7 +48,8 @@ Send chat requests to `http://127.0.0.1:3000/v1/chat` with an `x-client-id` head
 
 ## Limits
 
-- Upstream URLs are `http://` only: the crate ships a minimal HTTP/1.1 client because no TLS dependency is allowed. See `docs/ARCHITECTURE.md`.
+- The upstream must accept HTTP/1.1. The crate ships a minimal client for it, with TLS 1.2 and 1.3 by rustls. See `docs/ARCHITECTURE.md`.
+- With an `http://` upstream the `authorization` header travels in the clear: use it only for a server on the same machine or network.
 - Token counts are an approximation: the number of maximal alphanumeric runs in an event's data.
 - Request bodies are capped at 1 MiB, SSE lines at 16 KiB and single events at 1 MiB.
 

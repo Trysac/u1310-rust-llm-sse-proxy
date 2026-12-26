@@ -76,7 +76,7 @@ fn channel_body(rx: mpsc::Receiver<Result<Vec<u8>, Infallible>>) -> Body {
 /// Configuration for [`SseProxy`].
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
-    /// Upstream URL that receives the chat requests (`http://` only).
+    /// Upstream URL that receives the chat requests (`https://` or `http://`).
     pub upstream: String,
     /// Token quota for clients without an override.
     pub default_quota: u64,
@@ -89,6 +89,8 @@ pub struct ProxyConfig {
     pub retry_attempts: u32,
     /// Delay between upstream attempts.
     pub retry_backoff_ms: u64,
+    /// Extra authority trusted for `https://` upstreams, as a DER certificate.
+    pub root_certificate: Option<Vec<u8>>,
 }
 
 impl ProxyConfig {
@@ -97,7 +99,7 @@ impl ProxyConfig {
     /// # Errors
     ///
     /// Returns [`Error::InvalidUpstream`] when the URL is blank, longer than
-    /// 2048 bytes or not an `http://` URL.
+    /// 2048 bytes or not an `https://` or `http://` URL.
     pub fn new(upstream: &str) -> Result<Self, Error> {
         let url = upstream.trim();
         if url.is_empty() {
@@ -106,9 +108,9 @@ impl ProxyConfig {
         if url.len() > 2048 {
             return Err(Error::InvalidUpstream("longer than 2048 bytes".to_owned()));
         }
-        if !url.starts_with("http://") {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
             return Err(Error::InvalidUpstream(
-                "only http:// upstreams are supported (https needs a TLS dependency)".to_owned(),
+                "only https:// and http:// upstreams are supported".to_owned(),
             ));
         }
         Ok(Self {
@@ -118,6 +120,7 @@ impl ProxyConfig {
             max_clients: 10_000,
             retry_attempts: 1,
             retry_backoff_ms: 100,
+            root_certificate: None,
         })
     }
 
@@ -132,6 +135,13 @@ impl ProxyConfig {
     #[must_use]
     pub fn with_client_quota(mut self, client: &str, quota: u64) -> Self {
         self.client_quotas.insert(client.to_owned(), quota);
+        self
+    }
+
+    /// Trusts one more authority for `https://` upstreams, besides the public ones.
+    #[must_use]
+    pub fn with_root_certificate(mut self, der: &[u8]) -> Self {
+        self.root_certificate = Some(der.to_vec());
         self
     }
 
@@ -166,7 +176,7 @@ impl SseProxy {
     /// # Errors
     ///
     /// Returns [`Error::InvalidConfig`] when the quota or the client cap is
-    /// zero, and [`Error::Metrics`] when the metric registry fails.
+    /// zero or the root certificate is unusable, and [`Error::Metrics`] when the metric registry fails.
     pub fn new(config: ProxyConfig) -> Result<Self, Error> {
         if config.default_quota == 0 {
             return Err(Error::InvalidConfig(
@@ -178,6 +188,11 @@ impl SseProxy {
                 "max_clients must be at least 1".to_owned(),
             ));
         }
+        let timeout = Duration::from_secs(10);
+        let client = match &config.root_certificate {
+            Some(root) => HttpClient::with_root_certificate(timeout, root)?,
+            None => HttpClient::new(timeout),
+        };
         let metrics = Metrics::new()?;
         let quotas = QuotaRegistry::new(
             config.default_quota,
@@ -185,7 +200,7 @@ impl SseProxy {
             config.max_clients,
         );
         Ok(Self {
-            client: HttpClient::new(Duration::from_secs(10)),
+            client,
             config,
             quotas,
             metrics,

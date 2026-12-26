@@ -2,17 +2,22 @@
 //!
 //! The allowed dependency set offers no HTTP client with a streaming body API,
 //! so this module implements the small subset the proxy needs: `POST` with a
-//! fixed body, `Content-Length`, chunked and read-until-close response bodies,
-//! and `http://` URLs only (no TLS dependency is allowed).
+//! fixed body and `Content-Length`, chunked and read-until-close response
+//! bodies, over plain TCP or TLS (rustls).
 
 use std::fmt::Write as _;
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use crate::error::{Error, clip};
 
@@ -27,17 +32,67 @@ const MAX_TRAILERS: usize = 64;
 /// Bytes read from the socket per call.
 const READ_SIZE: usize = 16 * 1024;
 
+/// A connection to the upstream, with or without TLS.
+trait Connection: AsyncRead + AsyncWrite + Send + Sync + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Sync + Unpin> Connection for T {}
+
+type BoxedConnection = Box<dyn Connection>;
+
 /// A minimal HTTP/1.1 client.
 #[derive(Debug, Clone)]
 pub struct HttpClient {
     connect_timeout: Duration,
+    tls: Arc<ClientConfig>,
 }
 
 impl HttpClient {
-    /// Creates a client with the given connect timeout.
+    /// Creates a client with the given connect timeout, which covers the TLS handshake too.
+    ///
+    /// `https://` servers must present a certificate of a public authority (Mozilla's list).
     #[must_use]
     pub fn new(connect_timeout: Duration) -> Self {
-        Self { connect_timeout }
+        Self::with_roots(connect_timeout, public_roots())
+    }
+
+    /// Creates a client that also trusts `root`, an authority certificate in DER form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] when the certificate cannot be read.
+    pub fn with_root_certificate(connect_timeout: Duration, root: &[u8]) -> Result<Self, Error> {
+        let mut roots = public_roots();
+        roots
+            .add(CertificateDer::from(root.to_vec()))
+            .map_err(|_| Error::InvalidConfig("unusable root certificate".to_owned()))?;
+        Ok(Self::with_roots(connect_timeout, roots))
+    }
+
+    fn with_roots(connect_timeout: Duration, roots: RootCertStore) -> Self {
+        let tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("the provider supports TLS 1.2 and 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Self {
+            connect_timeout,
+            tls: Arc::new(tls),
+        }
+    }
+
+    async fn connect(&self, target: &Target) -> Result<BoxedConnection, Error> {
+        let stream = TcpStream::connect((target.host.as_str(), target.port))
+            .await
+            .map_err(|error| Error::Upstream(clip(&error.to_string())))?;
+        if !target.tls {
+            return Ok(Box::new(stream));
+        }
+        let name = ServerName::try_from(target.host.clone())
+            .map_err(|_| Error::InvalidUpstream("invalid host".to_owned()))?;
+        let stream = TlsConnector::from(self.tls.clone())
+            .connect(name, stream)
+            .await
+            .map_err(|error| Error::Upstream(clip(&error.to_string())))?;
+        Ok(Box::new(stream))
     }
 
     /// Sends `method` to `url` with `headers` and `body`.
@@ -66,13 +121,9 @@ impl HttpClient {
                 return Err(Error::InvalidHeader(clip(name)));
             }
         }
-        let stream = tokio::time::timeout(
-            self.connect_timeout,
-            TcpStream::connect((target.host.as_str(), target.port)),
-        )
-        .await
-        .map_err(|_| Error::Upstream("connect timed out".to_owned()))?
-        .map_err(|error| Error::Upstream(clip(&error.to_string())))?;
+        let stream = tokio::time::timeout(self.connect_timeout, self.connect(&target))
+            .await
+            .map_err(|_| Error::Upstream("connect timed out".to_owned()))??;
         send_request(stream, method, &target, headers, body).await
     }
 }
@@ -87,7 +138,7 @@ pub struct HttpResponse {
 
 /// Reads an HTTP body incrementally: `Content-Length`, chunked, or until close.
 pub struct BodyReader {
-    stream: TcpStream,
+    stream: BoxedConnection,
     buf: Vec<u8>,
     mode: Mode,
     chunk: Chunk,
@@ -244,8 +295,12 @@ impl BodyReader {
     }
 }
 
+fn public_roots() -> RootCertStore {
+    webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()
+}
+
 async fn send_request(
-    mut stream: TcpStream,
+    mut stream: BoxedConnection,
     method: &str,
     target: &Target,
     headers: &[(String, String)],
@@ -275,7 +330,7 @@ async fn send_request(
     read_response(stream).await
 }
 
-async fn read_response(mut stream: TcpStream) -> Result<HttpResponse, Error> {
+async fn read_response(mut stream: BoxedConnection) -> Result<HttpResponse, Error> {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let head;
     loop {
@@ -302,7 +357,11 @@ async fn read_response(mut stream: TcpStream) -> Result<HttpResponse, Error> {
     parse_response(&head, buf, stream)
 }
 
-fn parse_response(head: &str, buf: Vec<u8>, stream: TcpStream) -> Result<HttpResponse, Error> {
+fn parse_response(
+    head: &str,
+    buf: Vec<u8>,
+    stream: BoxedConnection,
+) -> Result<HttpResponse, Error> {
     let mut lines = head.split("\r\n");
     let status = lines
         .next()
@@ -347,6 +406,7 @@ fn parse_response(head: &str, buf: Vec<u8>, stream: TcpStream) -> Result<HttpRes
 }
 
 struct Target {
+    tls: bool,
     authority: String,
     host: String,
     port: u16,
@@ -354,11 +414,15 @@ struct Target {
 }
 
 fn parse_url(url: &str) -> Result<Target, Error> {
-    let rest = url.strip_prefix("http://").ok_or_else(|| {
-        Error::InvalidUpstream(
-            "only http:// URLs are supported (https needs a TLS dependency)".to_owned(),
-        )
-    })?;
+    let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(Error::InvalidUpstream(
+            "only https:// and http:// URLs are supported".to_owned(),
+        ));
+    };
     let (authority, path) = match rest.split_once('/') {
         Some((authority, path)) => (authority, format!("/{path}")),
         None => (rest, "/".to_owned()),
@@ -369,12 +433,13 @@ fn parse_url(url: &str) -> Result<Target, Error> {
             port.parse::<u16>()
                 .map_err(|_| Error::InvalidUpstream("invalid port".to_owned()))?,
         ),
-        None => (authority, 80),
+        None => (authority, if tls { 443 } else { 80 }),
     };
     if host.is_empty() {
         return Err(Error::InvalidUpstream("empty host".to_owned()));
     }
     Ok(Target {
+        tls,
         authority: authority.to_owned(),
         host: host.to_owned(),
         port,
@@ -390,7 +455,7 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
 ///
 /// `tokio` is compiled without the `io-util` feature here, so the base
 /// `AsyncRead` trait is polled directly through `std::future::poll_fn`.
-async fn read_some(stream: &mut TcpStream, buf: &mut [u8]) -> Result<usize, io::Error> {
+async fn read_some(stream: &mut BoxedConnection, buf: &mut [u8]) -> Result<usize, io::Error> {
     poll_fn(|cx| {
         let mut read_buf = ReadBuf::new(buf);
         Pin::new(&mut *stream)
@@ -401,7 +466,7 @@ async fn read_some(stream: &mut TcpStream, buf: &mut [u8]) -> Result<usize, io::
 }
 
 /// Writes all of `data` to `stream` without the `io-util` extension traits.
-async fn write_all(stream: &mut TcpStream, mut data: &[u8]) -> Result<(), io::Error> {
+async fn write_all(stream: &mut BoxedConnection, mut data: &[u8]) -> Result<(), io::Error> {
     while !data.is_empty() {
         let written = poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, data)).await?;
         if written == 0 {
@@ -412,7 +477,8 @@ async fn write_all(stream: &mut TcpStream, mut data: &[u8]) -> Result<(), io::Er
         }
         data = &data[written..];
     }
-    Ok(())
+    // TLS may still hold the last record.
+    poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx)).await
 }
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
